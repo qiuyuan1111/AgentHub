@@ -424,7 +424,8 @@ def chat_with_agent(
     answer = chat_with_tools(
         message=request.message,
         history=history,
-        summary=summary
+        summary=summary,
+        system_prompt=conversation.agent.system_prompt
     )
 
     # 6. 把用户消息存入记忆存储
