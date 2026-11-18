@@ -374,3 +374,95 @@ def health():
 
 
 
+from fastapi import Depends
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.conversation_service import (
+    get_or_create_conversation
+)
+
+@app.post("/agents/{agent_id}/chat")
+def chat_with_agent(
+    agent_id: int,
+    request: chatRequest,
+    db: Session = Depends(get_db) # 这个参数不要由前端传，而是调用函数 `get_db` 自动生成
+):
+    """
+    Agent对话接口
+    路径参数 agent_id：要对话的智能体ID
+    请求体 request：chatRequest，包含 session_id、用户消息 message
+    db：数据库会话依赖注入
+    """
+
+    # 1. 获取/创建会话记录：agent_id + session_id 唯一标识会话
+    # 内部会校验Agent是否存在，不存在直接抛404业务异常
+    conversation = get_or_create_conversation(
+        db=db,
+        agent_id=agent_id,
+        session_id=request.session_id
+    )
+
+    # 2. 构造内存层（向量库/Redis记忆）的会话key
+    # 注意：这里用数据库conversation自增id作为记忆key，不是前端传来的session_id
+    memory_session_id = (
+        f"conversation:{conversation.id}"
+    )
+
+    # 3. 获取该会话的长文本摘要（用于RAG/长记忆压缩）
+    summary = get_summary(
+        memory_session_id
+    )
+
+    # 4. 获取最近N轮聊天历史（短期上下文）
+    history = get_recent_history(
+        memory_session_id,
+        max_turns=MAX_HISTORY_TURNS
+    )
+
+    # 5. 调用带工具能力的LLM，传入用户消息、近期历史、长摘要，生成回复
+    answer = chat_with_tools(
+        message=request.message,
+        history=history,
+        summary=summary
+    )
+
+    # 6. 把用户消息存入记忆存储
+    add_message(
+        memory_session_id,
+        "user",
+        request.message
+    )
+
+    # 7. 把助手回复存入记忆存储
+    add_message(
+        memory_session_id,
+        "assistant",
+        answer
+    )
+
+    # 8. 尝试更新会话摘要（长记忆压缩逻辑）
+    # 摘要更新是次要逻辑，失败不阻断主流程，只打警告日志
+    try:
+        update_summary_if_needed(
+            session_id=memory_session_id,
+            max_turns=MAX_HISTORY_TURNS
+        )
+    except Exception:
+        logger.warning(
+            "会话摘要更新失败 | conversation_id=%s",
+            conversation.id,
+            exc_info=True
+        )
+
+    # 9. 返回标准结构
+    return {
+        "code": 0,
+        "message": "success",
+        "data": {
+            "agent_id": agent_id,
+            "conversation_id": conversation.id,
+            "session_id": request.session_id,
+            "answer": answer
+        }
+    }
