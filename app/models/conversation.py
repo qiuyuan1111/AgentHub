@@ -26,9 +26,10 @@ from sqlalchemy.orm import (
 from app.database import Base
 
 
-# 仅类型检查时导入Agent，运行时不会执行该import，规避循环导入
+# 仅类型检查时导入Agent、Message，运行时不会执行该import，规避循环导入
 if TYPE_CHECKING:
     from app.models.agent import Agent
+    from app.models.message import Message
 
 
 class Conversation(Base):
@@ -96,4 +97,14 @@ class Conversation(Base):
     # back_populates="conversations" 去Agent模型找名字叫conversations的relationship配对
     agent: Mapped["Agent"] = relationship(
         back_populates="conversations"
+    )
+
+    # cascade="all, delete-orphan"：级联规则
+    #   all：所有操作（新增、修改、刷新等）同步到关联的 Message
+    #   delete-orphan：孤儿删除，如果消息脱离当前会话（conversation_id 置空），自动删除这条消息
+    # order_by="Message.id"：查询消息时，默认按消息id升序返回，保证对话顺序
+    messages: Mapped[list["Message"]] = relationship(
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+        order_by="Message.id"
     )
