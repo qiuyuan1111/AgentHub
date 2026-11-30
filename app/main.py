@@ -382,45 +382,59 @@ from app.conversation_service import (
     get_or_create_conversation
 )
 
+from app.message_service import (
+    save_conversation_turn
+)
 @app.post("/agents/{agent_id}/chat")
 def chat_with_agent(
     agent_id: int,
     request: chatRequest,
-    db: Session = Depends(get_db) # 这个参数不要由前端传，而是调用函数 `get_db` 自动生成
+    db: Session = Depends(get_db)  # 这个参数不要由前端传，而是调用 get_db 自动生成
 ):
     """
-    Agent对话接口
-    路径参数 agent_id：要对话的智能体ID
-    请求体 request：chatRequest，包含 session_id、用户消息 message
-    db：数据库会话依赖注入
+    Agent 对话接口
+
+    路径参数 agent_id：
+        要对话的智能体 ID
+
+    请求体 request：
+        chatRequest，包含 session_id、用户消息 message
+
+    db：
+        数据库会话依赖注入
     """
 
-    # 1. 获取/创建会话记录：agent_id + session_id 唯一标识会话
-    # 内部会校验Agent是否存在，不存在直接抛404业务异常
+    # 1. 获取 / 创建 Conversation
+    # agent_id + session_id 唯一确定一条会话
+    # 内部同时检查 Agent 是否真实存在
     conversation = get_or_create_conversation(
         db=db,
         agent_id=agent_id,
         session_id=request.session_id
     )
 
-    # 2. 构造内存层（向量库/Redis记忆）的会话key
-    # 注意：这里用数据库conversation自增id作为记忆key，不是前端传来的session_id
+    # 2. 构造 Redis 中使用的会话 Key
+    # 不再直接使用前端传来的 session_id
+    # 而是使用 PostgreSQL 中唯一的 conversation.id
     memory_session_id = (
         f"conversation:{conversation.id}"
     )
 
-    # 3. 获取该会话的长文本摘要（用于RAG/长记忆压缩）
+    # 3. 从 Redis 获取较早历史的摘要
     summary = get_summary(
         memory_session_id
     )
 
-    # 4. 获取最近N轮聊天历史（短期上下文）
+    # 4. 从 Redis 获取最近 N 轮完整聊天历史
     history = get_recent_history(
-        memory_session_id,
+        session_id=memory_session_id,
         max_turns=MAX_HISTORY_TURNS
     )
 
-    # 5. 调用带工具能力的LLM，传入用户消息、近期历史、长摘要，生成回复
+    # 5. 调用 Agent
+    # AgentHub 基础规则
+    # +
+    # 当前 Agent 自己的 system_prompt
     answer = chat_with_tools(
         message=request.message,
         history=history,
@@ -428,35 +442,78 @@ def chat_with_agent(
         system_prompt=conversation.agent.system_prompt
     )
 
-    # 6. 把用户消息存入记忆存储
-    add_message(
-        memory_session_id,
-        "user",
-        request.message
+    # ==================================================
+    # 6. PostgreSQL 持久化
+    # PostgreSQL 是 Source of Truth
+    # 用户消息 + 助手回答必须作为同一轮完整对话保存
+    # 如果数据库保存失败，save_conversation_turn 内部会 rollback
+    # 并抛出 AppException，中止本次请求
+    # ==================================================
+    save_conversation_turn(
+        db=db,
+        conversation_id=conversation.id,
+        user_content=request.message,
+        assistant_content=answer
     )
 
-    # 7. 把助手回复存入记忆存储
-    add_message(
-        memory_session_id,
-        "assistant",
-        answer
-    )
+    # ==================================================
+    # 7. 更新 Redis 会话记忆
+    # Redis 是快速记忆层，不是最终真实数据来源
+    # Redis 写入失败时：
+    # - PostgreSQL 中的数据已经保存
+    # - 不让整个聊天请求因此失败
+    # - 记录 warning 日志
+    # ==================================================
+    memory_updated = False
 
-    # 8. 尝试更新会话摘要（长记忆压缩逻辑）
-    # 摘要更新是次要逻辑，失败不阻断主流程，只打警告日志
     try:
-        update_summary_if_needed(
+        # 保存用户消息
+        add_message(
             session_id=memory_session_id,
-            max_turns=MAX_HISTORY_TURNS
+            role="user",
+            content=request.message
         )
+
+        # 保存助手回答
+        add_message(
+            session_id=memory_session_id,
+            role="assistant",
+            content=answer
+        )
+
+        memory_updated = True
+
     except Exception:
         logger.warning(
-            "会话摘要更新失败 | conversation_id=%s",
+            "Redis 会话记忆写入失败 | conversation_id=%s",
             conversation.id,
             exc_info=True
         )
 
-    # 9. 返回标准结构
+    # ==================================================
+    # 8. 更新 Redis 中的长记忆摘要
+    #
+    # 只有 Redis 消息成功写入以后才更新摘要，
+    # 否则 Redis 当前状态本身就不完整，
+    # 此时继续生成摘要没有意义。
+    # ==================================================
+    if memory_updated:
+        try:
+            update_summary_if_needed(
+                session_id=memory_session_id,
+                max_turns=MAX_HISTORY_TURNS
+            )
+
+        except Exception:
+            # 摘要属于辅助能力
+            # 摘要失败不能影响已经完成的聊天请求
+            logger.warning(
+                "会话摘要更新失败 | conversation_id=%s",
+                conversation.id,
+                exc_info=True
+            )
+
+    # 9. 返回结果
     return {
         "code": 0,
         "message": "success",
