@@ -385,6 +385,10 @@ from app.conversation_service import (
 from app.message_service import (
     save_conversation_turn
 )
+
+from app.conversation_memory_service import (
+    load_conversation_context
+)
 @app.post("/agents/{agent_id}/chat")
 def chat_with_agent(
     agent_id: int,
@@ -421,14 +425,12 @@ def chat_with_agent(
     )
 
     # 3. 从 Redis 获取较早历史的摘要
-    summary = get_summary(
-        memory_session_id
-    )
-
     # 4. 从 Redis 获取最近 N 轮完整聊天历史
-    history = get_recent_history(
-        session_id=memory_session_id,
-        max_turns=MAX_HISTORY_TURNS
+    summary, history = load_conversation_context(
+        db=db,
+        conversation_id=conversation.id,
+        memory_session_id=memory_session_id,
+        max_turns=MAX_HISTORY_TURNS,
     )
 
     # 5. 调用 Agent

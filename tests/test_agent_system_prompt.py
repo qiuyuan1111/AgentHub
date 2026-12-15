@@ -7,24 +7,30 @@ import app.main as main
 def test_chat_with_tools_combines_base_and_agent_prompt(monkeypatch):
     """
     测试目标：
-    llm.chat_with_tools 内部会自动拼接【平台基础提示词】+【Agent自定义system_prompt】
-    传给大模型的 system message 里面两者都要存在。
+    llm.chat_with_tools 内部会自动拼接
+    【平台基础提示词】+【Agent 自定义 system_prompt】。
+
+    传给大模型的 system message 里面两者都必须存在。
 
     monkeypatch：
-    pytest 内置工具，用来 mock / 替换函数，避免调用真实 LLM。
+    pytest 内置工具，用来 mock / 替换函数，
+    避免测试时调用真实 LLM。
     """
 
-    # 可变字典，用来捕获mock函数收到的入参，内部函数可以修改它
+    # 可变字典，用来捕获 mock 函数收到的参数。
     captured = {}
 
     def fake_create(**kwargs):
         """
         mock OpenAI SDK 的 chat.completions.create 函数。
         """
-        # 把传给 LLM 的完整 messages 保存下来，后续断言检查system prompt
+
+        # 保存真正准备发送给 LLM 的 messages，
+        # 后面用于检查 system prompt。
         captured["messages"] = kwargs["messages"]
 
-        # 模拟OpenAI返回结构，SimpleNamespace支持用 . 访问属性
+        # 模拟 OpenAI / DeepSeek 的返回结构。
+        # SimpleNamespace 支持使用 .属性 的方式访问。
         return SimpleNamespace(
             choices=[
                 SimpleNamespace(
@@ -36,14 +42,15 @@ def test_chat_with_tools_combines_base_and_agent_prompt(monkeypatch):
             ]
         )
 
-    # 将真实的LLM请求函数替换为fake_create，拦截真实网络请求
+    # 将真实 LLM 网络请求替换成 fake_create。
     monkeypatch.setattr(
         llm.client.chat.completions,
         "create",
         fake_create
     )
 
-    # 调用待测试函数，传入Agent自定义角色提示词
+    # 调用待测试函数，
+    # 同时传入当前 Agent 自己的 system_prompt。
     answer = llm.chat_with_tools(
         message="你好",
         history=[],
@@ -54,32 +61,44 @@ def test_chat_with_tools_combines_base_and_agent_prompt(monkeypatch):
         )
     )
 
-    # 断言：函数返回mock写死的答案
+    # 断言：
+    # 函数最终返回 mock 写死的回答。
     assert answer == "测试回答"
 
-    # 获取发送给LLM的第一条system消息内容
+    # 获取发送给 LLM 的第一条 system message。
     system_content = captured["messages"][0]["content"]
 
-    # 断言1：平台内置基础提示词存在
+    # 断言 1：
+    # AgentHub 平台自己的基础规则仍然存在。
     assert "AgentHub 企业智能助手" in system_content
 
-    # 断言2：Agent自定义的system_prompt被拼接进去
+    # 断言 2：
+    # 当前 Agent 自己的 system_prompt 也被拼接进去了。
     assert "你是海盗船长" in system_content
 
 
 def test_agent_chat_passes_agent_system_prompt(monkeypatch):
     """
     测试目标：
-    上层 chat_with_agent（接口业务函数）
-    能够正确从 Agent 配置中取出 system_prompt，
-    并原样传给 chat_with_tools。
 
-    这个测试只检查 system_prompt 的透传链路。
-    数据库、Redis、摘要、LLM 等其他依赖全部 mock，
-    避免其他模块影响当前测试。
+    上层 chat_with_agent（接口业务函数）
+    能够正确从 Agent 配置中读取 system_prompt，
+    并原样传递给 chat_with_tools。
+
+    当前测试只负责检查 system_prompt 的透传链路。
+
+    Conversation 获取、上下文恢复、PostgreSQL 消息保存、
+    Redis 写入、摘要更新、LLM 调用等其他功能全部 mock，
+    避免其他模块影响这个测试。
     """
 
-    # 构造假的Conversation对象，模拟真实代码 conversation.agent.system_prompt 的访问结构
+    # --------------------------------------------------
+    # 构造假的 Conversation 对象
+    #
+    # 模拟真实代码：
+    #
+    # conversation.agent.system_prompt
+    # --------------------------------------------------
     conversation = SimpleNamespace(
         id=123,
         agent=SimpleNamespace(
@@ -88,8 +107,11 @@ def test_agent_chat_passes_agent_system_prompt(monkeypatch):
     )
 
     # --------------------------------------------------
-    # mock 1：获取或创建会话
-    # 不访问PostgreSQL，无论入参是什么，直接返回上面构造的假conversation
+    # mock 1：
+    # 获取 / 创建 Conversation
+    #
+    # 不真正访问 PostgreSQL。
+    # 无论传入什么参数，都返回上面的假 conversation。
     # --------------------------------------------------
     monkeypatch.setattr(
         main,
@@ -98,38 +120,54 @@ def test_agent_chat_passes_agent_system_prompt(monkeypatch):
     )
 
     # --------------------------------------------------
-    # mock 2：Redis读取摘要
-    # 当前测试不关心摘要，固定返回空字符串
+    # mock 2：
+    # 加载 Conversation 上下文
+    #
+    # 新版本 chat_with_agent 已经不再直接调用：
+    #
+    # get_summary()
+    # get_recent_history()
+    #
+    # 而是统一调用：
+    #
+    # load_conversation_context()
+    #
+    # 它的返回值是：
+    #
+    # (summary, history)
+    #
+    # 当前测试不关心历史和摘要，
+    # 所以返回：
+    #
+    # summary = ""
+    # history = []
     # --------------------------------------------------
     monkeypatch.setattr(
         main,
-        "get_summary",
-        lambda session_id: ""
+        "load_conversation_context",
+        lambda **kwargs: ("", [])
     )
 
     # --------------------------------------------------
-    # mock 3：Redis读取最近历史
-    # 当前测试不关心历史，固定返回空列表
+    # 捕获 chat_with_tools 收到的 system_prompt
     # --------------------------------------------------
-    monkeypatch.setattr(
-        main,
-        "get_recent_history",
-        lambda *args, **kwargs: []
-    )
-
-    # 捕获 chat_with_tools 收到的system_prompt
     captured = {}
 
     def fake_chat_with_tools(**kwargs):
         """
-        mock 自己封装的 chat_with_tools
-        不调用真实LLM，只记录传入的system_prompt
+        mock 我们自己封装的 chat_with_tools。
+
+        不调用真实 LLM，
+        只记录传进去的 system_prompt。
         """
+
         captured["system_prompt"] = kwargs["system_prompt"]
+
         return "测试回复"
 
     # --------------------------------------------------
-    # mock 4：替换真实的chat_with_tools
+    # mock 3：
+    # 替换真正的 Agent / LLM 调用。
     # --------------------------------------------------
     monkeypatch.setattr(
         main,
@@ -138,8 +176,22 @@ def test_agent_chat_passes_agent_system_prompt(monkeypatch):
     )
 
     # --------------------------------------------------
-    # mock 5：PostgreSQL消息持久化
-    # 本测试只验证参数透传，存库逻辑已经单独测试过，这里跳过
+    # mock 4：
+    # PostgreSQL Message 持久化
+    #
+    # 真实代码：
+    #
+    # save_conversation_turn(...)
+    #
+    # 内部会执行：
+    #
+    # db.add_all(...)
+    # db.commit()
+    #
+    # 当前测试不测试消息持久化，
+    # 所以直接 mock 掉。
+    #
+    # 消息持久化由 test_message_service.py 单独测试。
     # --------------------------------------------------
     monkeypatch.setattr(
         main,
@@ -148,8 +200,11 @@ def test_agent_chat_passes_agent_system_prompt(monkeypatch):
     )
 
     # --------------------------------------------------
-    # mock 6：Redis写入消息
-    # 当前测试不关心缓存写入，空实现跳过
+    # mock 5：
+    # Redis 写入消息
+    #
+    # 当前测试不关心 Redis，
+    # 所以什么都不做。
     # --------------------------------------------------
     monkeypatch.setattr(
         main,
@@ -158,8 +213,11 @@ def test_agent_chat_passes_agent_system_prompt(monkeypatch):
     )
 
     # --------------------------------------------------
-    # mock 7：Redis会话摘要更新
-    # 当前测试不关心摘要更新逻辑，空实现跳过
+    # mock 6：
+    # Redis Summary 更新
+    #
+    # 当前测试不关心摘要更新逻辑，
+    # 所以什么都不做。
     # --------------------------------------------------
     monkeypatch.setattr(
         main,
@@ -167,27 +225,45 @@ def test_agent_chat_passes_agent_system_prompt(monkeypatch):
         lambda *args, **kwargs: None
     )
 
+    # --------------------------------------------------
     # 构造接口请求体
+    # --------------------------------------------------
     request = main.chatRequest(
         session_id="test-session",
         message="你好"
     )
 
+    # --------------------------------------------------
     # 直接调用业务函数 chat_with_agent
-    # 不是走HTTP请求，Depends不会自动注入db；db逻辑已经mock，传object()占位
+    #
+    # 注意：
+    #
+    # 这里不是通过 FastAPI HTTP 请求调用，
+    # 因此 Depends(get_db) 不会自动执行。
+    #
+    # 当前所有真实数据库逻辑都已经被 mock，
+    # 所以这里可以继续使用 object() 作为 db 占位对象。
+    # --------------------------------------------------
     result = main.chat_with_agent(
         agent_id=1,
         request=request,
         db=object()
     )
 
-    # 断言1：Agent里的system_prompt成功透传给chat_with_tools
+    # --------------------------------------------------
+    # 断言 1：
+    # Agent 中的 system_prompt
+    # 被正确传递给 chat_with_tools。
+    # --------------------------------------------------
     assert (
         captured["system_prompt"]
         == "你是专业售后客服。"
     )
 
-    # 断言2：接口返回mock的回答
+    # --------------------------------------------------
+    # 断言 2：
+    # 接口返回的是 fake_chat_with_tools 的测试回复。
+    # --------------------------------------------------
     assert (
         result["data"]["answer"]
         == "测试回复"
